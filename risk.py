@@ -5,8 +5,9 @@ import networkx as nx
 
 COLS = ["transaction_id", "timestamp", "sender_account", "receiver_account",
         "amount", "channel", "city", "sender_account_age_days"]
-W = {"amount": 45, "night": 25, "burst": 35, "new": 30, "transit": 45,
-     "fanin": 35, "threshold": 25, "cycle": 50}
+W = {"amount": 45, "night": 35, "burst": 35, "new": 30, "transit": 45,
+     "fanin": 35, "threshold": 25, "cycle": 50,
+     "drop": 70, "series": 45, "split": 50}
 
 def load(src):
     df = pd.read_csv(src)
@@ -35,12 +36,14 @@ def score(df):
         other = mine.amount.drop(i)
         if len(other) >= 3 and t.amount >= 5 * other.median():
             add(i, "amount", f"сумма в {t.amount / other.median():.0f} раз выше обычной для счёта")
+        if len(other) < 3 and t.amount >= 50 * df.amount.median():
+            add(i, "amount", "очень крупная сумма для счёта почти без истории")
         if t.timestamp.hour < 5:
             add(i, "night", f"перевод в {t.timestamp:%H:%M} ночи")
-        win = mine[(mine.timestamp <= t.timestamp) & (mine.timestamp >= t.timestamp - pd.Timedelta("10min"))]
+        win = mine[(mine.timestamp <= t.timestamp) & (mine.timestamp >= t.timestamp - pd.Timedelta("15min"))]
         if len(win) >= 4:
             for j in win.index:
-                add(j, "burst", f"серия из {len(win)} переводов за 10 минут")
+                add(j, "burst", f"серия из {len(win)} переводов за 15 минут")
         if t.sender_account_age_days < 30 and t.amount >= big:
             add(i, "new", f"новый счёт ({t.sender_account_age_days:.0f} дн.) отправляет крупную сумму")
         inc = by_r.get(t.sender_account)
@@ -60,6 +63,43 @@ def score(df):
                 add(j, "fanin", f"получатель собрал деньги от {n} отправителей за сутки")
         if any(lim * 0.97 <= t.amount < lim for lim in (50000, 100000, 500000, 1000000)):
             add(i, "threshold", f"сумма {t.amount:,.0f} ₸ чуть ниже круглого порога")
+    # Массовый сбор: много отправителей и суммы заметно выше типичных (не похоже на магазин)
+    for acc, g in by_r.items():
+        for t in g.timestamp:
+            w = g[(g.timestamp <= t) & (g.timestamp >= t - pd.Timedelta("30h"))]
+            if w.sender_account.nunique() >= 8 and w.amount.median() >= 1.4 * df.amount.median():
+                for j in w.index:
+                    add(j, "drop", "массовый сбор крупных сумм от многих отправителей на один счёт")
+    # Серия сумм чуть ниже порога одному получателю
+    near = df[[any(l * 0.97 <= a < l for l in (50000, 100000, 500000, 1000000)) for a in df.amount]]
+    for _, g in near.groupby(["sender_account", "receiver_account"]):
+        for t in g.timestamp:
+            w = g[(g.timestamp <= t) & (g.timestamp >= t - pd.Timedelta("24h"))]
+            if len(w) >= 3:
+                for j in w.index:
+                    add(j, "series", "дробление: серия переводов чуть ниже порога одному получателю")
+    # Свой признак: разделил на 3+ счёта и снова собрал на одном
+    hour = pd.Timedelta("1h")
+    for a, g in by_s.items():
+        for t0 in g.timestamp:
+            out1 = g[(g.timestamp >= t0) & (g.timestamp <= t0 + hour) & (g.amount >= 5 * df.amount.median())]
+            if out1.receiver_account.nunique() < 3:
+                continue
+            legs = {}
+            for i, t in out1.iterrows():
+                nxt = by_s.get(t.receiver_account)
+                if nxt is not None:
+                    for j, u in nxt[(nxt.timestamp > t.timestamp) & (nxt.timestamp <= t.timestamp + hour)].iterrows():
+                        legs.setdefault(u.receiver_account, {})[t.receiver_account] = (i, j)
+            for c, mids in legs.items():
+                if len(mids) >= 3:
+                    ids = [k for pair in mids.values() for k in pair]
+                    inc = by_r.get(a)
+                    if inc is not None:
+                        ids += list(inc[(inc.timestamp < t0) & (inc.timestamp >= t0 - hour)
+                                        & (inc.amount >= 0.9 * out1.amount.sum())].index)
+                    for k in ids:
+                        add(k, "split", f"деньги разделили на {len(mids)} счёта и снова собрали на {c}")
     # Свой признак: деньги по кругу A -> B -> C -> A за 48 часов
     def walk(path):
         first, last = df.loc[path[0]], df.loc[path[-1]]
